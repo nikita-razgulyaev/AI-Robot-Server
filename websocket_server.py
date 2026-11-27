@@ -213,7 +213,7 @@ async def set_ai_mode(module: str = Form(...), mode: str = Form(...)):
     """
     Переключение режима AI модулей.
     module: "stt", "tts", "llm"
-    mode: "local" или "cloud"
+    mode: "local" | "cloud" | "qwen" (qwen только для tts)
     """
     if module not in ["stt", "tts", "llm"]:
         return JSONResponse(
@@ -221,9 +221,10 @@ async def set_ai_mode(module: str = Form(...), mode: str = Form(...)):
             status_code=400
         )
 
-    if mode not in ["local", "cloud"]:
+    allowed_modes = ["local", "cloud", "qwen", "qwen_clone"] if module == "tts" else ["local", "cloud"]
+    if mode not in allowed_modes:
         return JSONResponse(
-            {"status": "error", "message": "Invalid mode. Use 'local' or 'cloud'"},
+            {"status": "error", "message": f"Invalid mode for {module}. Use one of: {allowed_modes}"},
             status_code=400
         )
 
@@ -2168,6 +2169,7 @@ PANEL_HTML = """
                   <div class="segmented" id="ttsSegmented">
                     <button id="ttsLocalBtn" onclick="setAIMode('tts','local')">Локально</button>
                     <button id="ttsCloudBtn" onclick="setAIMode('tts','cloud')">Облако</button>
+                    <button id="ttsQwenBtn" onclick="setAIMode('tts','qwen')">Qwen</button>
                   </div>
                   <select class="select-line" id="ttsModelSelect" onchange="setTTSSpeaker(this.value)" style="margin-top:6px;"></select>
                 </div>
@@ -2688,6 +2690,10 @@ PANEL_HTML = """
       const cloudBtn = document.getElementById(mod+'CloudBtn');
       if (localBtn) localBtn.classList.toggle('active', mode === 'local');
       if (cloudBtn) cloudBtn.classList.toggle('active', mode === 'cloud');
+      if (mod === 'tts') {
+        const qwenBtn = document.getElementById('ttsQwenBtn');
+        if (qwenBtn) qwenBtn.classList.toggle('active', mode === 'qwen');
+      }
     });
     updateModelSelectsUI();
   }

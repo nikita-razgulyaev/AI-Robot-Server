@@ -67,13 +67,36 @@ stt:
 
 # === TTS ===
 tts:
-    mode: "cloud" # local / cloud / edge — облако (edge-tts): не грузит CPU ноутбука синтезом речи
+    # Режимы: local | cloud | qwen (VoiceDesign) | qwen_clone (Base + ref audio)
+    mode: "qwen_clone"
     silero_speaker: "aidar"
     silero_pitch_semitones: 1.5
     silero_rate: 1.05
     edge_voice: "ru-RU-DmitryNeural"
     edge_speed: 1.0
     edge_pitch: "+15Hz"
+    # --- Qwen3-TTS-12Hz-1.7B-VoiceDesign ---
+    # Голос задаётся текстовым описанием (instruct), без reference-аудио.
+    # При первом запуске модель скачается с Hugging Face (~3.5–4.5 ГБ).
+    qwen:
+        model: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        device: "cpu" # auto | cuda:0 | cpu
+        dtype: "float32" # на CPU — float32; на GPU — bfloat16
+        attn_implementation: "sdpa" # sdpa надёжнее; flash_attention_2 — если установлен flash-attn
+        language: "Russian"
+        # --- Клонирование голоса (режим tts.mode: "qwen_clone") ---
+        # Нужна модель Base + эталонное аудио. Эталон обрезается до max_ref_sec.
+        clone_model: "Qwen/Qwen3-TTS-12Hz-0.6B-Base" # 0.6B легче по RAM; 1.7B — лучше качество
+        ref_audio: "assets/soren_ref.wav" # 5–16 сек чистой речи
+        ref_text: "Когда воцарился мир, пришло время праздновать. И маленькие совы которых судьба и шторм привели к древу, теперь стояли перед королём и королевой как юные стражи." # дословная расшифровка
+        max_ref_sec: 16.0 # обрезка вводного аудио
+        x_vector_only_mode: false # true = только отпечаток, без ICL по тексту
+
+        # Описание голоса Сорена — можно менять на лету через set_speaker / set_instruct
+        # Для русского лучше начинать instruct с "Native Russian speech."
+        instruct: >-
+            Native Russian speech. Calm slightly raspy mid-pitch male voice of a wise
+            tree guardian, solemn and warm. Measured, confident pace, no rush.
 
 # === LLM ===
 llm:
@@ -139,7 +162,7 @@ audio:
 servos:
     pca9685_channels: 16
     pca9685_address: 0x40
-    pca9685_2_address: 0x41   # вторая плата — адрес задаётся перемычкой A0 на плате
+    pca9685_2_address: 0x41 # вторая плата — адрес задаётся перемычкой A0 на плате
     pca9685_freq: 50
     min_angle: 0
     max_angle: 180
@@ -164,10 +187,10 @@ quick_answers:
 backlight:
     enabled: false
     manual_state: false
-    latitude: 59.2239    # Вологда
+    latitude: 59.2239 # Вологда
     longitude: 39.8845
-    timezone: "Europe/Moscow"   # Вологда живёт по московскому времени (UTC+3)
-    check_interval_sec: 60      # как часто пересчитывать закат/рассвет и слать обновление на устройство
+    timezone: "Europe/Moscow" # Вологда живёт по московскому времени (UTC+3)
+    check_interval_sec: 60 # как часто пересчитывать закат/рассвет и слать обновление на устройство
 
 # === Поведение по датчикам опоры ===
 # Две тактовые кнопки: в лапе (нажата = стоит на опоре) и в крыле (нажата = держат
@@ -177,9 +200,9 @@ backlight:
 behavior:
     enabled: true
     rules_file: "character/behavior/rules.yaml"
-    confirm_ms: 40            # подтверждение любого нового состояния опоры
-    confirm_none_ms: 80       # подтверждение "опоры нет" (защита от ложного падения)
-    self_flight_timeout_sec: 60   # окно, в котором потеря опоры после команды взлёта считается взлётом
+    confirm_ms: 40 # подтверждение любого нового состояния опоры
+    confirm_none_ms: 80 # подтверждение "опоры нет" (защита от ложного падения)
+    self_flight_timeout_sec: 60 # окно, в котором потеря опоры после команды взлёта считается взлётом
 
 # === Микродвижения («дыхание») ===
 # Джиттер-слой подмешивает к позе покоя колебания в 1–2°. Выключен: такие движения

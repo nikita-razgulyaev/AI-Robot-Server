@@ -73,6 +73,25 @@ FREETTS_VOICE = _config.get("tts", {}).get("edge_voice", "ru-RU-DmitryNeural")
 FREETTS_SPEED = float(_config.get("tts", {}).get("edge_speed", 1.0))
 FREETTS_PITCH = _config.get("tts", {}).get("edge_pitch", "+15Hz")
 
+# === Qwen3-TTS VoiceDesign ===
+_qwen_tts = _config.get("tts", {}).get("qwen", {})
+QWEN_TTS_MODEL = _qwen_tts.get("model", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+QWEN_TTS_DEVICE = _qwen_tts.get("device", "auto")  # auto | cuda:0 | cpu
+QWEN_TTS_DTYPE = _qwen_tts.get("dtype", "bfloat16")  # bfloat16 | float16 | float32
+QWEN_TTS_ATTN = _qwen_tts.get("attn_implementation", "flash_attention_2")  # flash_attention_2 | sdpa | none
+QWEN_TTS_LANGUAGE = _qwen_tts.get("language", "Russian")
+QWEN_TTS_INSTRUCT = _qwen_tts.get(
+    "instruct",
+    "Native Russian speech. Calm slightly raspy mid-pitch male voice of a wise tree guardian, "
+    "solemn and warm. Measured, confident pace, no rush."
+)
+# === Qwen3-TTS Base (voice clone) ===
+QWEN_CLONE_MODEL = _qwen_tts.get("clone_model", "Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+QWEN_CLONE_REF_AUDIO = _qwen_tts.get("ref_audio", "assets/soren_ref.wav")  # путь от корня проекта
+QWEN_CLONE_REF_TEXT = _qwen_tts.get("ref_text", "Я Сорен, страж Великого Древа.")
+QWEN_CLONE_MAX_REF_SEC = float(_qwen_tts.get("max_ref_sec", 15.0))  # обрезка эталона
+QWEN_CLONE_XVECTOR_ONLY = bool(_qwen_tts.get("x_vector_only_mode", False))
+
 # ========== LLM ==========
 LLM_MODE = _config.get("llm", {}).get("mode", "local")
 

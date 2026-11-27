@@ -18,8 +18,12 @@ torch==2.3.1
 torchaudio==2.3.1
 
 # TTS - FreeTTS (edge-tts облачный, бесплатный)
-edge-tts>=7.2.8 # неофициальный клиент, Microsoft периодически меняет защиту (Sec-MS-GEC) —
+edge-tts>=7.2.8  # неофициальный клиент, Microsoft периодически меняет защиту (Sec-MS-GEC) —
                  # держим свежую версию, а не жёсткий пин, чтобы фиксы приходили сами
+
+# TTS - Qwen3-TTS VoiceDesign (локальный, голос по текстовому описанию)
+# Модель ~1.7B, при первом запуске скачивается с Hugging Face (~3.5–4.5 ГБ)
+qwen-tts>=0.1.0
 
 # LLM - Local Language Model
 llama-cpp-python==0.2.85
