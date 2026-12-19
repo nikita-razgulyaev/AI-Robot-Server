@@ -102,15 +102,41 @@ tts:
 llm:
     mode: "cloud" # local / cloud — облако (Hugging Face Inference Providers): секунды на ответ вместо минуты на слабом CPU
     local_model_path: "models/qwen2.5-7b-instruct-Q4_K_M.gguf" # старая рабочая база (дообученная была дефектной, откат)
-    n_ctx: 2048 # при fast_mode: true промпт короткий (Soren_short.txt, без RAG) — большой контекст больше не нужен
-    n_threads: 4
+    n_ctx: 4096 # компаньон-промпт для 7B ~1000–1500 токенов + ответ; KV-кэш при 4096 занимает ~250 МБ
+    n_threads: 4 # потоки генерации: ставь число ФИЗИЧЕСКИХ ядер (не логических), больше — обычно медленнее
+    n_threads_batch: 0 # потоки обработки промпта; 0 = как n_threads (можно поставить больше, если ядер хватает)
+    n_batch: 512
+    # Запасная локальная модель в режиме компаньона (companion.enabled). 7B на CPU медленная,
+    # поэтому ответы короткие, а sampling мягче: repeat_penalty 1.15 из legacy ломает русскую морфологию.
+    local_companion:
+        temperature: 0.7
+        top_p: 0.9
+        top_k: 40
+        min_p: 0.05
+        repeat_penalty: 1.08
+    # Переход облако -> локальная модель
+    failover:
+        cloud_timeout_sec: 10 # пока есть локальная модель, ждать облако недолго (иначе timeout×retries = минута тишины)
+        cloud_retries: 1
+        cooldown_sec: 45 # после сбоя облака столько секунд отвечаем локально, не дёргая облако на каждую реплику
+        preload_local: false # true = грузить локальную 7B при старте в фоне (~5 ГБ RAM, зато без паузы при первом сбое)
     temperature: 0.6
     repeat_penalty: 1.15
     # Hugging Face Inference Providers: "<model_id>:<провайдер|fastest|cheapest>".
-    # Llama 3.3 70B Instruct — НЕ reasoning-модель (в отличие от gpt-oss), отвечает сразу,
-    # без скрытой цепочки рассуждений. :fastest уводит на Cerebras/Groq (сотни-тысячи ток/сек).
-    cloud_model: "meta-llama/Llama-3.3-70B-Instruct:fastest"
-    cloud_api_key: "" # Берётся из .env HF_TOKEN (huggingface.co/settings/tokens, право "Make calls to Inference Providers")
+    # Qwen3.5-27B — по умолчанию думает (reasoning), поэтому ниже cloud_extra_body отключает
+    # рассуждения: для живой беседы они только добавляют секунды задержки.
+    # Точное имя модели и cloud_base_url зависят от провайдера — сверься с его каталогом
+    # (для Hugging Face router допустим суффикс ":fastest" / ":<провайдер>").
+    cloud_model: "Qwen/Qwen3.5-27B"
+    cloud_api_key: "" # Берётся из .env: LLM_API_KEY (любой провайдер) или HF_TOKEN
+    # OpenAI-совместимый API провайдера; запрос уходит на <cloud_base_url>/chat/completions
+    cloud_base_url: "https://router.huggingface.co/v1"
+    cloud_timeout_sec: 30
+    cloud_retries: 2 # повторы при сетевых сбоях, 429 и 5xx (паузы 0.6 с, 1.2 с, ...)
+    # Доп. поля тела запроса. Для Qwen3.x — отключение рассуждений. Если провайдер не знает
+    # поле — удали эту строку (ответ всё равно очищается от <think>, но пустой ответ
+    # из-за потраченных на рассуждения токенов даст ошибку и повтор).
+    cloud_extra_body: {"chat_template_kwargs": {"enable_thinking": false}}
     # Куратированные списки моделей для выпадающего списка в /panel (AI Core).
     # Выбор в панели применяется сразу — движок перезагружается с новой моделью
     # без рестарта сервера. "id" — то, что летит в POST /llm_model.
@@ -122,6 +148,9 @@ llm:
           label: "Mistral 7B Instruct v0.3 (Q4_K_M)"
           path: "models/mistral-7b-instruct-v0.3.Q4_K_M.gguf"
     cloud_models:
+        - id: "qwen3.5-27b"
+          label: "Qwen3.5 27B (компаньон)"
+          model: "Qwen/Qwen3.5-27B"
         - id: "llama-3.3-70b-fastest"
           label: "Llama 3.3 70B Instruct (fastest)"
           model: "meta-llama/Llama-3.3-70B-Instruct:fastest"
@@ -178,6 +207,68 @@ servos:
 # ("как тебя зовут") и команд роботу ("помаши крылом", "кивни").
 quick_answers:
     enabled: true
+    # Пока включён companion, эти разговорные ответы НЕ берутся из словаря, а идут в LLM —
+    # так «как дела?» учитывает время суток и прошлые разговоры, а лор отвечается в живой
+    # манере. Команды движения (помаши, кивни, покачай головой) и behavior_* остаются мгновенными.
+    # Верни id в игру словаря, просто удалив его из списка.
+    companion_conversational_ids:
+        - hello
+        - who_are_you
+        - how_are_you
+        - thanks
+        - goodbye
+        - best_friend
+        - the_band
+        - brother_kludd
+        - sister_eglantine
+        - parents
+        - mentor_ezylryb
+        - mrs_plithiver
+        - where_from
+        - great_tree
+        - pure_ones
+        - st_aggies
+        - gylfie
+        - twilight
+        - digger
+        - guardians
+        - lyze_of_kiel
+        - chaw
+        - glaux
+        - starsight
+        - home_tree
+
+# === ИИ-компаньон: постоянная память, время, характер (modules/companion.py) ===
+# Включает: полный диалог в SQLite (переживает перезапуск), факты о собеседнике / о Сорене /
+# общие договорённости (вынимает сама модель в фоне, ответ не задерживается), итоги старых
+# разговоров, поиск похожих моментов из прошлого, текущее время ПК, живой тон вместо
+# «мудрого наставника». Работает с облачной моделью (llm.mode: cloud).
+companion:
+    enabled: true
+    db_path: "memory/companion.db"
+    persona_file: "character/companion_prompt.txt"
+    timezone: "" # пусто = часовой пояс ПК; иначе IANA, напр. "Europe/Moscow"
+    recent_turns: 12 # сколько последних пар реплик отдаётся модели дословно
+    facts_every_turns: 4 # раз в сколько пар реплик извлекать факты ("запомни ..." — сразу)
+    summary_every_turns: 16 # когда старых несжатых пар набралось столько — сжать в итог
+    max_facts_in_prompt: 30
+    max_summaries_in_prompt: 4
+    max_recall: 3 # сколько «похожих моментов из прошлого» подмешивать
+    lore_top_k: 3 # сколько фрагментов канона мира подмешивать по теме реплики
+    max_reply_tokens: 220
+    max_reply_chars: 420 # ответ длиннее режется по границе предложения (озвучка дорогая)
+    # Урезанный профиль для запасной локальной 7B: контекст ограничен, а каждый токен промпта на CPU стоит
+    # времени. Если промпт всё равно не влезает в llm.n_ctx, сервер сам упрощает его (без канона и итогов,
+    # затем без истории). Не используется, пока работает облако.
+    local:
+        persona_file: "character/companion_prompt_local.txt"
+        recent_turns: 4
+        max_facts: 12
+        max_summaries: 2
+        max_recall: 1
+        lore_top_k: 2
+        max_reply_tokens: 110 # ~2 короткие фразы; генерация на CPU ~3–6 ток/с
+        max_reply_chars: 300
 
 # === Подсветка-ночник в подставке (адресная лента) ===
 # Авто-режим: горит, когда устройство подключено к серверу И сейчас между

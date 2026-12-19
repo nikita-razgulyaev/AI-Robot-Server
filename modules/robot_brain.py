@@ -16,6 +16,7 @@ from modules.servo_controller import ServoController
 from modules.memory import MemoryManager
 from modules import memory_flags
 from modules.quick_answers import quick_answers
+from modules.companion import companion
 from modules.semantic_quick_match import semantic_quick_match
 from modules.wake_word import strip_wake_word
 from modules.animation_loader import animation_book
@@ -32,6 +33,7 @@ from config.settings import (
     LLM_CLOUD_MODELS,
     WHISPER_MODELS,
     QUICK_ANSWERS_ENABLED,
+    QUICK_ANSWERS_COMPANION_IDS,
     FACE_TRACKING_ENABLED,
     DIALOG_ACTIVE_TIMEOUT_SEC,
     PROVISIONAL_DIALOG_TIMEOUT_SEC,
@@ -502,6 +504,9 @@ class RobotBrain:
         if qa is None:
             return None
 
+        if companion.enabled and qa.id in QUICK_ANSWERS_COMPANION_IDS:
+            return None  # разговорные реплики отдаём LLM — у неё есть память, время и характер
+
         variant = quick_answers.pick_response(qa)
         logger.info(f"⚡ Быстрый ответ '{qa.id}' (без LLM): {user_text!r} -> {variant.text!r}")
 
@@ -544,9 +549,11 @@ class RobotBrain:
         if quick is not None:
             if self.memory:
                 self.memory.record_interaction(user_text, quick["text"], quick["emotion"])
+            companion.record_turn(user_text, quick["text"], quick["emotion"])
             return quick
 
-        memory_context = self._build_memory_context(user_text)
+        # Компаньон сам собирает всю память и время в промпт — старый контекст не нужен
+        memory_context = "" if companion.enabled else self._build_memory_context(user_text)
         return self.llm.generate(user_text, self.vision_context, memory_context)
 
     def _build_memory_context(self, user_text: str) -> str:

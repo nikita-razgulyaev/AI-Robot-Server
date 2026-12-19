@@ -2,16 +2,21 @@
 import logging
 import json
 import re
+import threading
+import time
 from pathlib import Path
 from typing import List, Dict, Optional
 from config.settings import (
     LLM_MODE, LLM_MODEL_PATH, LLM_N_CTX, LLM_N_THREADS, LLM_TEMPERATURE, LLM_REPEAT_PENALTY,
     CHARACTER_DIR, RAG_TOP_K, CLOUD_API_KEY, CLOUD_MODEL_NAME,
     LLM_LOCAL_MODELS, LLM_CLOUD_MODELS,
-    LORA_ENABLED, LORA_PATH, LORA_SCALE, FAST_MODE
+    LORA_ENABLED, LORA_PATH, LORA_SCALE, FAST_MODE,
+    CLOUD_BASE_URL, CLOUD_TIMEOUT_SEC, CLOUD_RETRIES, CLOUD_EXTRA_BODY,
+    LLM_N_BATCH, LLM_N_THREADS_BATCH, LLM_LOCAL_COMPANION, LLM_FAILOVER
 )
 from modules.qdrant_singleton import get_qdrant_client, get_encoder, encode_text
 from modules import memory_flags
+from modules.companion import companion, parse_reply, pick_emotion, trim_unfinished, AI_LEAK_RE
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +150,23 @@ class KeywordRAG:
 
 # === Облачный LLM через Hugging Face Inference Providers (OpenAI-совместимый роутер) ===
 
+def local_fallback_available() -> bool:
+    """Есть ли на диске локальная модель, на которую можно перейти при сбое облака"""
+    return LLM_MODEL_PATH is not None and Path(LLM_MODEL_PATH).exists()
+
+
+def _attach_companion_lore(engine):
+    """Канон мира для компаньона берётся из лёгкого KeywordRAG (без Qdrant и энкодера) — общий для обоих движков"""
+    if not companion.enabled:
+        return
+    if engine.keyword_rag is None:
+        rag_path = CHARACTER_DIR / "Soren_rag_chunks.json"
+        if not rag_path.exists():
+            rag_path = CHARACTER_DIR / "Soren_rag_chunks.jsonl"
+        engine.keyword_rag = KeywordRAG(rag_path)
+    companion.set_lore_search(engine.keyword_rag.search)
+
+
 class CloudLLMEngine:
     """Облачный LLM через Hugging Face Inference Providers — роутер сам выбирает
     самого быстрого провайдера (Cerebras/Groq/и др.) под нужную модель"""
@@ -152,7 +174,7 @@ class CloudLLMEngine:
     def __init__(self, memory_manager=None, model_name: str = None):
         self.api_key = CLOUD_API_KEY
         self.model = model_name or CLOUD_MODEL_NAME
-        self.base_url = "https://router.huggingface.co/v1/chat/completions"
+        self.base_url = CLOUD_BASE_URL.rstrip("/") + "/chat/completions"
         self.conversation_history = []
         self.system_prompt = ""
         self.vector_rag = None
@@ -163,12 +185,13 @@ class CloudLLMEngine:
         self._load_system_prompt()
         self._load_rag()
         self._load_emotion_keywords()
+        self._init_companion()
 
         if not self.api_key:
-            logger.warning("HF_TOKEN не задан! Облачный LLM не будет работать.")
+            logger.warning("LLM_API_KEY / HF_TOKEN не задан! Облачный LLM не будет работать.")
         if not self.model:
             logger.warning("llm.cloud_model не задан в config.yaml! Облачный LLM не будет работать.")
-        logger.info(f"☁️ Облачный LLM (Hugging Face Inference Providers) инициализирован: {self.model}")
+        logger.info(f"☁️ Облачный LLM инициализирован: {self.model} @ {self.base_url} (компаньон: {companion.enabled})")
 
     def _load_system_prompt(self):
         # fast_mode: короткий промпт (character/Soren_short.txt) — без полного канона,
@@ -265,58 +288,126 @@ class CloudLLMEngine:
         messages.append({"role": "user", "content": user_message})
         return messages
 
+    def _init_companion(self):
+        """Режим компаньона берёт канон мира из лёгкого KeywordRAG (без Qdrant и энкодера)"""
+        _attach_companion_lore(self)
+
+    @staticmethod
+    def _extract_text(data: dict) -> str:
+        """Текст ответа из OpenAI-совместимого JSON; reasoning_content намеренно игнорируется"""
+        content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        return content.strip() if isinstance(content, str) else ""
+
+    def _request_completion(self, messages: List[Dict], max_tokens: int = 256,
+                            temperature: Optional[float] = None, fast_fail: bool = True):
+        """POST в облако с повторами при сетевых сбоях/429/5xx. Возвращает (текст, ошибка).
+
+        fast_fail: пока на диске есть локальная модель, ждём облако недолго (failover.*) — иначе
+        при сбое пользователь молчит timeout×retries секунд. Фоновые вызовы памяти его отключают."""
+        import requests
+
+        timeout, retries = CLOUD_TIMEOUT_SEC, CLOUD_RETRIES
+        if fast_fail and local_fallback_available():
+            timeout = float(LLM_FAILOVER.get("cloud_timeout_sec", 10))
+            retries = int(LLM_FAILOVER.get("cloud_retries", 1))
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": LLM_TEMPERATURE if temperature is None else temperature,
+            "max_tokens": max_tokens,
+            **CLOUD_EXTRA_BODY,
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json; charset=utf-8"}
+
+        error = "unknown"
+        for attempt in range(retries + 1):
+            try:
+                response = requests.post(self.base_url, headers=headers, data=body, timeout=timeout)
+            except requests.RequestException as e:
+                error = f"network: {e}"
+            else:
+                if response.status_code == 200:
+                    text = self._extract_text(response.json())
+                    if text:
+                        return text, None
+                    error = "empty response (модель потратила max_tokens на рассуждения?)"
+                elif response.status_code in (429, 500, 502, 503, 504):
+                    error = f"HTTP {response.status_code}"
+                else:
+                    try:
+                        error = response.json().get("error", {}).get("message", f"HTTP {response.status_code}")
+                    except Exception:
+                        error = f"HTTP {response.status_code}: {response.text[:200]}"
+                    logger.error(f"Облачный LLM ошибка (без повтора): {error}")
+                    return None, error
+            if attempt < retries:
+                delay = 0.6 * (2 ** attempt)
+                logger.warning(f"Облачный LLM: {error} — повтор через {delay:.1f}с ({attempt + 1}/{retries})")
+                time.sleep(delay)
+        logger.error(f"Облачный LLM недоступен: {error}")
+        return None, error
+
+    def _memory_llm_call(self, messages: List[Dict], max_tokens: int) -> str:
+        """Вызов для фоновых задач памяти (факты, итоги): низкая температура, ошибки не пробрасываем"""
+        text, _ = self._request_completion(messages, max_tokens, temperature=0.2, fast_fail=False)
+        return text or ""
+
+    @staticmethod
+    def _error_result(error: str) -> dict:
+        return {
+            "text": f"*(пауза)* ... Прости, друг. Ветер сменил направление. Повтори, пожалуйста. (Ошибка: {error})",
+            "action": None,
+            "emotion": "calm",
+            "error": error,
+        }
+
+    def _generate_companion(self, user_message: str, vision_context: str) -> dict:
+        emotions = list(self.emotion_keywords) or None
+        messages = companion.build_messages(user_message, vision_context, emotions)
+
+        raw, error = self._request_completion(messages, companion.max_reply_tokens)
+        if error:
+            return self._error_result(error)
+        text, tag = parse_reply(raw, emotions, companion.max_reply_chars)
+
+        if text and AI_LEAK_RE.search(text):
+            logger.info("Companion: ответ в стиле ИИ-ассистента — одна повторная попытка")
+            retry = [*messages[:-1], {"role": "user", "content": user_message +
+                     "\n\n(Ответь иначе: живой речью совы-друга, без фраз ИИ-ассистента.)"}]
+            raw2, error2 = self._request_completion(retry, companion.max_reply_tokens)
+            if not error2:
+                text2, tag2 = parse_reply(raw2, emotions, companion.max_reply_chars)
+                if text2 and not AI_LEAK_RE.search(text2):
+                    text, tag = text2, tag2
+
+        if not text:
+            return self._error_result("пустой ответ после очистки")
+
+        emotion = pick_emotion(tag, self._detect_emotion(text), emotions)
+
+        companion.record_turn(user_message, text, emotion, llm_call=self._memory_llm_call)
+        return {"text": text, "action": None, "emotion": emotion}
+
     def generate(self, user_message: str, vision_context: str = "", memory_context: str = "") -> dict:
         if not self.api_key:
             return {
-                "text": "HF_TOKEN не задан. Получи токен на https://huggingface.co/settings/tokens (с правом Make calls to Inference Providers) и добавь в .env",
+                "text": "Ключ облачной модели не задан. Добавь LLM_API_KEY (или HF_TOKEN) в .env",
                 "action": None,
                 "emotion": "calm",
                 "error": "no_api_key",
             }
 
         try:
-            import requests
+            if companion.enabled:
+                return self._generate_companion(user_message, vision_context)
 
             messages = self._build_messages(user_message, vision_context, memory_context)
-
-            payload = {
-                "model": self.model,
-                "messages": messages,
-                "temperature": LLM_TEMPERATURE,
-                "max_tokens": 256
-            }
-
-            json_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-            logger.info(f"HF Inference Providers запрос: model={self.model}, messages={len(messages)}")
-
-            response = requests.post(
-                self.base_url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json; charset=utf-8"
-                },
-                data=json_body,
-                timeout=60
-            )
-
-            logger.info(f"HF Inference Providers ответ: status={response.status_code}")
-
-            if response.status_code == 200:
-                data = response.json()
-                response_text = data["choices"][0]["message"]["content"].strip()
-            else:
-                try:
-                    error_data = response.json()
-                    error_msg = error_data.get("error", {}).get("message", f"HTTP {response.status_code}")
-                except Exception:
-                    error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-                logger.error(f"HF Inference Providers ошибка: {error_msg}")
-                return {
-                    "text": f"*(пауза)* ... Прости, друг. Ветер сменил направление. Повтори, пожалуйста. (Ошибка: {error_msg})",
-                    "action": None,
-                    "emotion": "calm",
-                    "error": error_msg,
-                }
+            logger.info(f"Облачный LLM запрос: model={self.model}, messages={len(messages)}")
+            response_text, error = self._request_completion(messages, 256)
+            if error:
+                return self._error_result(error)
 
             response_text = re.sub(r'^(Сорен:|Assistant:|AI:)', '', response_text).strip()
             response_text = re.sub(r'\*.*?\*', '', response_text)
@@ -365,10 +456,12 @@ class LocalLLMEngine:
         self.keyword_rag = None
         self.emotion_keywords = {}
         self.memory = memory_manager
+        self._lock = threading.Lock()  # llama.cpp-контекст не потокобезопасен: один вызов за раз
 
         self._load_system_prompt()
         self._load_rag()
         self._load_emotion_keywords()
+        _attach_companion_lore(self)
         self._load_model()
 
     def _load_system_prompt(self):
@@ -432,8 +525,11 @@ class LocalLLMEngine:
                 "model_path": str(self.model_path),
                 "n_ctx": LLM_N_CTX,
                 "n_threads": LLM_N_THREADS,
+                "n_batch": LLM_N_BATCH,
                 "verbose": False
             }
+            if LLM_N_THREADS_BATCH > 0:
+                kwargs["n_threads_batch"] = LLM_N_THREADS_BATCH
 
             if LORA_ENABLED and LORA_PATH.exists():
                 kwargs["lora_path"] = str(LORA_PATH)
@@ -442,8 +538,9 @@ class LocalLLMEngine:
             elif LORA_ENABLED:
                 logger.warning(f"LoRA файл не найден: {LORA_PATH}")
 
+            started = time.monotonic()
             self.model = Llama(**kwargs)
-            logger.info("LLM загружена")
+            logger.info(f"LLM загружена за {time.monotonic() - started:.1f}с (n_ctx={LLM_N_CTX}, n_threads={LLM_N_THREADS})")
         except Exception as e:
             logger.error(f"Ошибка загрузки модели: {e}")
             self.model = None
@@ -503,6 +600,45 @@ class LocalLLMEngine:
         messages.append({"role": "user", "content": user_message})
         return messages
 
+    def _count_tokens(self, messages: List[Dict]) -> int:
+        """Токены промпта токенайзером самой модели (+ служебные токены ChatML на каждое сообщение)"""
+        return sum(len(self.model.tokenize(m["content"].encode("utf-8"), add_bos=False)) + 6
+                   for m in messages) + 4
+
+    def _generate_companion(self, user_message: str, vision_context: str) -> dict:
+        """Ответ запасной 7B в режиме компаньона: урезанный промпт под n_ctx, стабильный префикс
+        для KV-кэша, мягкий sampling. Память не обслуживается (факты/итоги извлекает только облако)"""
+        emotions = list(self.emotion_keywords) or None
+        reply_tokens = companion.profile("local").max_reply_tokens
+        messages, prof = companion.build_fitted(user_message, vision_context, emotions,
+                                                self._count_tokens, LLM_N_CTX - reply_tokens - 32)
+        sampling = {key: LLM_LOCAL_COMPANION[key]
+                    for key in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty")
+                    if key in LLM_LOCAL_COMPANION}
+
+        started = time.monotonic()
+        with self._lock:
+            output = self.model.create_chat_completion(
+                messages=messages,
+                max_tokens=prof.max_reply_tokens,
+                stop=["</s>", "<|im_end|>", "\nСобеседник:", "\nПользователь:"],
+                **sampling,
+            )
+        choice = output["choices"][0]
+        text, tag = parse_reply(choice["message"]["content"] or "", emotions, prof.max_reply_chars)
+        if choice.get("finish_reason") == "length":
+            text = trim_unfinished(text)
+        if not text:
+            return {"text": "Мысли улетели далеко. Повтори, пожалуйста.", "action": None,
+                    "emotion": "calm", "error": "empty local reply"}
+
+        emotion = pick_emotion(tag, self._detect_emotion(text), emotions)
+        logger.info(f"💻 Локальный ответ ({prof.name}) за {time.monotonic() - started:.1f}с")
+        # llm_call не передаём: извлекать факты на той же CPU-модели нельзя — это заблокирует ответы на минуты.
+        # Необработанные реплики подхватит облако, когда вернётся.
+        companion.record_turn(user_message, text, emotion)
+        return {"text": text, "action": None, "emotion": emotion}
+
     def generate(self, user_message: str, vision_context: str = "", memory_context: str = "") -> dict:
         if self.model is None:
             return {
@@ -512,6 +648,9 @@ class LocalLLMEngine:
             }
 
         try:
+            if companion.enabled:
+                return self._generate_companion(user_message, vision_context)
+
             messages = self._build_prompt(user_message, vision_context, memory_context)
 
             output = self.model.create_chat_completion(
@@ -565,12 +704,16 @@ class LLMEngine:
         self.local_engine = None
         self.cloud_engine = None
         self.memory = memory_manager
+        self._cloud_down_until = 0.0  # до этого момента (time.monotonic) облако считаем лежащим
+        self._local_lock = threading.Lock()
         self.local_model_id = self._find_local_model_id(str(LLM_MODEL_PATH) if LLM_MODEL_PATH else None)
         self.cloud_model_id = self._find_cloud_model_id(CLOUD_MODEL_NAME)
 
         if self.mode == "cloud":
             self.cloud_engine = CloudLLMEngine(memory_manager)
-            logger.info("☁️ LLM режим: ОБЛАЧНЫЙ (Hugging Face Inference Providers)")
+            logger.info("☁️ LLM режим: ОБЛАЧНЫЙ")
+            if LLM_FAILOVER.get("preload_local") and local_fallback_available():
+                threading.Thread(target=self._get_local_fallback, name="local-llm-preload", daemon=True).start()
         else:
             self.local_engine = LocalLLMEngine(memory_manager)
             logger.info("💻 LLM режим: ЛОКАЛЬНЫЙ (llama.cpp + LoRA)")
@@ -653,10 +796,20 @@ class LLMEngine:
     def _get_local_fallback(self) -> "LocalLLMEngine":
         """Ленивая инициализация локальной модели — только когда облако реально
         недоступно, чтобы не грузить GGUF при старте в cloud-режиме."""
-        if self.local_engine is None:
-            logger.info("💻 Инициализирую локальный LLM как запасной вариант...")
-            self.local_engine = LocalLLMEngine(self.memory)
-        return self.local_engine
+        with self._local_lock:  # прогрев в фоне и первый сбой облака не должны грузить GGUF дважды
+            if self.local_engine is None:
+                logger.info("💻 Инициализирую локальный LLM как запасной вариант...")
+                self.local_engine = LocalLLMEngine(self.memory)
+            return self.local_engine
+
+    def _cloud_cooling_down(self) -> bool:
+        return local_fallback_available() and time.monotonic() < self._cloud_down_until
+
+    def _trip_cloud_breaker(self, error: str):
+        cooldown = float(LLM_FAILOVER.get("cooldown_sec", 45))
+        if cooldown > 0 and local_fallback_available():
+            self._cloud_down_until = time.monotonic() + cooldown
+            logger.warning(f"☁️ Облако недоступно ({error}) — {cooldown:.0f}с отвечаю локально, затем проверю снова")
 
     def generate(self, user_message: str, vision_context: str = "", memory_context: Optional[str] = None) -> dict:
         # Если вызывающий код (RobotBrain._build_memory_context) уже собрал контекст
@@ -668,15 +821,22 @@ class LLMEngine:
         memory_context = memory_context or ""
 
         if self.mode == "cloud" and self.cloud_engine:
-            result = self.cloud_engine.generate(user_message, vision_context, memory_context)
-            if result.get("error"):
-                logger.warning(
-                    f"☁️ Облачный LLM недоступен ({result.get('error')}) — "
-                    f"переключаюсь на локальную модель"
-                )
+            result = None
+            if not self._cloud_cooling_down():
+                result = self.cloud_engine.generate(user_message, vision_context, memory_context)
+                if result.get("error"):
+                    self._trip_cloud_breaker(result["error"])
+                else:
+                    self._cloud_down_until = 0.0
+            if result is None or result.get("error"):
+                if result is not None:
+                    logger.warning(f"☁️ Облачный LLM недоступен ({result.get('error')}) — переключаюсь на локальную модель")
                 local = self._get_local_fallback()
                 if local and local.model is not None:
-                    result = local.generate(user_message, vision_context, memory_context)
+                    result = local.generate(user_message, vision_context, memory_context)  # сам пишет ход в память
+                elif result is None:
+                    logger.warning("Локальная модель не загрузилась — пробую облако, несмотря на паузу")
+                    result = self.cloud_engine.generate(user_message, vision_context, memory_context)
                 else:
                     logger.error("Локальный LLM тоже недоступен — отдаю сообщение об ошибке")
         elif self.local_engine:
@@ -690,6 +850,7 @@ class LLMEngine:
         return result
 
     def clear_history(self):
+        companion.reset_context()
         if self.cloud_engine:
             self.cloud_engine.clear_history()
         if self.local_engine:

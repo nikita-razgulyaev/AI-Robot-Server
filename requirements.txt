@@ -52,6 +52,7 @@ librosa==0.10.2
 webrtcvad==2.0.10
 
 # Utilities
+tzdata>=2024.1  # база часовых поясов для Windows (companion.timezone)
 pydantic==2.8.2
 python-dotenv==1.0.1
 aiofiles==24.1.0

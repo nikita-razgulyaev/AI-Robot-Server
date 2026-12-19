@@ -105,9 +105,22 @@ LLM_MODEL_PATH = (BASE_DIR / _LOCAL_MODEL_PATH_STR) if _LOCAL_MODEL_PATH_STR els
 
 LLM_N_CTX = int(_config.get("llm", {}).get("n_ctx", 4096))
 LLM_N_THREADS = int(_config.get("llm", {}).get("n_threads", 4))
+LLM_N_BATCH = int(_config.get("llm", {}).get("n_batch", 512))
+LLM_N_THREADS_BATCH = int(_config.get("llm", {}).get("n_threads_batch", 0))  # 0 = как n_threads
+# Параметры генерации локальной 7B в режиме компаньона (отдельно от legacy temperature/repeat_penalty)
+LLM_LOCAL_COMPANION = _config.get("llm", {}).get("local_companion", {}) or {}
+# Переход на локальную модель при сбоях облака: короткие таймауты, пауза «облако лежит», прогрев
+LLM_FAILOVER = _config.get("llm", {}).get("failover", {}) or {}
 LLM_TEMPERATURE = float(_config.get("llm", {}).get("temperature", 0.6))
 LLM_REPEAT_PENALTY = float(_config.get("llm", {}).get("repeat_penalty", 1.15))
-CLOUD_API_KEY = os.getenv("HF_TOKEN", _config.get("llm", {}).get("cloud_api_key", ""))
+# Ключ облачной модели: LLM_API_KEY (любой OpenAI-совместимый провайдер), иначе HF_TOKEN, иначе config
+CLOUD_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("HF_TOKEN") or _config.get("llm", {}).get("cloud_api_key", "")
+# База OpenAI-совместимого API (запрос уходит на <base>/chat/completions)
+CLOUD_BASE_URL = _config.get("llm", {}).get("cloud_base_url", "https://router.huggingface.co/v1")
+CLOUD_TIMEOUT_SEC = float(_config.get("llm", {}).get("cloud_timeout_sec", 30))
+CLOUD_RETRIES = int(_config.get("llm", {}).get("cloud_retries", 2))
+# Доп. поля тела запроса (например chat_template_kwargs.enable_thinking=false для Qwen3.x)
+CLOUD_EXTRA_BODY = _config.get("llm", {}).get("cloud_extra_body", {}) or {}
 
 # Имя облачной модели — тоже строго из config.yaml (llm.cloud_model), без захардкоженного
 # значения по умолчанию. Обязательно, только если реально используется cloud-режим.
@@ -125,6 +138,11 @@ LLM_LOCAL_MODELS = _config.get("llm", {}).get("local_models", [])
 LLM_CLOUD_MODELS = _config.get("llm", {}).get("cloud_models", [])
 
 QUICK_ANSWERS_ENABLED = bool(_config.get("quick_answers", {}).get("enabled", True))
+# В режиме компаньона эти быстрые ответы отдаются LLM (с памятью и характером), а не готовой фразой
+QUICK_ANSWERS_COMPANION_IDS = set(_config.get("quick_answers", {}).get("companion_conversational_ids", []))
+
+# === ИИ-КОМПАНЬОН (постоянная память, время, характер) — см. modules/companion.py ===
+COMPANION_CONFIG = _config.get("companion", {}) or {}
 
 BACKLIGHT_AUTO_DEFAULT = bool(_config.get("backlight", {}).get("enabled", False))
 BACKLIGHT_MANUAL_DEFAULT = bool(_config.get("backlight", {}).get("manual_state", False))
