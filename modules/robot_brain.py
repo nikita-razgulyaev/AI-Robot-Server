@@ -13,6 +13,7 @@ from modules.llm import LLMEngine
 from modules.vision import VisionEngine
 from modules.audio_buffer import AudioBuffer
 from modules.servo_controller import ServoController
+from modules.servo_command_dispatch import dispatch_servo_command
 from modules.memory import MemoryManager
 from modules import memory_flags
 from modules.quick_answers import quick_answers
@@ -130,7 +131,8 @@ class RobotBrain:
         self.last_tts_utterance_id: int = 0
 
         self.on_servo_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None
-        self.wing_flap = WingFlapController(self.servos, lambda: self.on_servo_frame)
+        self.on_partial_servo_frame: Optional[Callable[[Dict[int, int]], Awaitable[None]]] = None
+        self.wing_flap = WingFlapController(self.servos, lambda: self.on_partial_servo_frame)
 
         # === Фоновые потоки для тяжёлых синхронных операций ===
         self._cv_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cv-worker")
@@ -195,9 +197,15 @@ class RobotBrain:
                     f"😴 Простой {IDLE_RETURN_TIMEOUT_SEC:.0f}с+ — возвращаю сервы в позу покоя"
                 )
                 self.current_emotion = "calm"
-                self.servos.set_all_servos(calm_angles, notify=False)
-                await self._notify_servo_frame()
-                self._idle_pose_applied = True
+                accepted = self.servos.set_all_servos(
+                    calm_angles, notify=False, owner="IDLE_WATCHDOG"
+                )
+                if accepted:
+                    await self._notify_servo_frame()
+                    self._idle_pose_applied = True
+                else:
+                    # An active leg owner (e.g. PPO) keeps exclusive control.
+                    self._idle_pose_applied = False
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -434,8 +442,9 @@ class RobotBrain:
 
         servo_changed = False
         if not action:
-            self.servos.set_all_servos(servo_angles, notify=False)
-            servo_changed = True
+            servo_changed = self.servos.set_all_servos(
+                servo_angles, notify=False, owner="VOICE_EMOTION"
+            )
 
         self._idle_pose_applied = (emotion == "calm")
         self._dialog_inactive_since = None
@@ -599,8 +608,9 @@ class RobotBrain:
 
         servo_changed = False
         if not llm_result.get("action"):
-            self.servos.set_all_servos(servo_angles, notify=False)
-            servo_changed = True
+            servo_changed = self.servos.set_all_servos(
+                servo_angles, notify=False, owner="VOICE_EMOTION"
+            )
 
         self._idle_pose_applied = (emotion == "calm")
         self._dialog_inactive_since = None
@@ -692,10 +702,12 @@ class RobotBrain:
         # (следующий раз, когда диалог начнётся заново, is_reorient сработает
         # и голова сразу прицелится в центр лица, прервав "оседание" при необходимости)
 
-        # ==================== КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ ====================
-        for i, angle in enumerate(servo_angles):
-            self.servos.current_angles[i] = angle
-            self.servos.target_angles[i] = angle
+        # Vision owns only head-tracking channels. Never rewrite the full
+        # 22-channel state here: that would bypass the leg ownership gate.
+        for servo_id in (FACE_PAN_SERVO, FACE_TILT_SERVO):
+            self.servos.set_servo(
+                servo_id, servo_angles[servo_id], notify=False, owner="VISION"
+            )
 
         self._was_dialog_active = dialog_active
         self._last_target_track_id = target_track_id
@@ -815,19 +827,23 @@ class RobotBrain:
         if cmd_type in ("servo", "servo_multi", "animation"):
             await arbiter.request(Priority.PANEL, duration_s=2.0, label=f"panel:{cmd_type}")
 
-        if cmd_type == "servo":
-            self.servos.set_servo(command["id"], command["angle"])
-            return {"status": "ok", "servo": command["id"], "angle": command["angle"]}
-
-        elif cmd_type == "servo_multi":
-            self.servos.set_all_servos(command["angles"])
-            return {"status": "ok", "angles": command["angles"]}
+        if cmd_type in ("servo", "servo_multi"):
+            return dispatch_servo_command(self.servos, command)
 
         elif cmd_type == "animation":
             if command["name"] not in animation_book:
                 return {"status": "error", "message": f"Анимация не найдена: {command['name']}"}
-            asyncio.create_task(self.servos.play_animation(command["name"], on_frame=self.on_servo_frame))
-            return {"status": "ok", "animation": command["name"]}
+            current_owner = self.servos.leg_ownership.snapshot().owner
+            if current_owner not in (None, "ANIMATION"):
+                return {
+                    "status": "rejected",
+                    "message": f"Суставами ног владеет {current_owner}",
+                    "reason": "leg_servo_owned_by_another_controller",
+                }
+            asyncio.create_task(self.servos.play_animation(
+                command["name"], on_frame=self.on_servo_frame, owner="ANIMATION"
+            ))
+            return {"status": "ok", "animation": command["name"], "queued": True}
 
         elif cmd_type == "list_animations":
             return {"status": "ok", "animations": animation_book.list_info()}
@@ -927,7 +943,7 @@ class RobotBrain:
 
                 if result.get("action"):
                     asyncio.create_task(self.servos.play_animation(result["action"], on_frame=self.on_servo_frame))
-                else:
+                elif result.get("servo_changed"):
                     await self._notify_servo_frame()
 
                 return {

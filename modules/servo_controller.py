@@ -5,6 +5,9 @@ from typing import List, Dict, Optional, Callable, Awaitable
 from pathlib import Path
 from config.settings import SERVO_CONFIG, CHARACTER_DIR
 from modules.animation_loader import animation_book
+from modules.leg_servo_ownership import (
+    LegServoOwnership, OwnershipError, SAFETY_OWNER
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +27,11 @@ class ServoController:
         self.emotion_poses: Dict[str, List[int]] = {}
         self._pca_servos = None
         self.on_servo_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None
+        # Единая защита всех writers на шесть суставов ног.
+        self.leg_ownership = LegServoOwnership(lease_seconds=0.5)
+        # Последний pending notify-task: отменяется при новом notify или
+        # смене generation, чтобы stale servo_update не ушёл в очередь TX.
+        self._pending_notify_task: Optional[asyncio.Task] = None
 
         self._load_emotion_poses()
 
@@ -54,91 +62,170 @@ class ServoController:
             logger.error(f"Ошибка загрузки поз эмоций: {e}")
 
     def _notify_servo_frame(self):
-        """Асинхронно уведомляет подписчиков (WebSocket → ESP32) о текущих углах."""
+        """Асинхронно уведомляет подписчиков, не выпуская устаревший кадр
+        после смены поколения ownership (например, после захвата PPO).
+
+        - Отменяет предыдущий pending notify-task, чтобы в event-loop не
+          копились старые deliver-корутины.
+        - Передаёт generation в callback (если он принимает 2 аргумента),
+          чтобы broadcast мог ещё раз проверить generation перед send_json.
+        - Дропает delivery, если generation уже сменился к моменту выполнения.
+        """
         if self.on_servo_frame is None:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self.on_servo_frame(self.current_angles.copy()))
+            angles = self.current_angles.copy()
+            generation = self.leg_ownership.snapshot().generation
+
+            # Отменить предыдущий undelivered notify — иначе после claim/release
+            # PPO старые кадры могут доехать до device_connections.
+            if self._pending_notify_task is not None and not self._pending_notify_task.done():
+                self._pending_notify_task.cancel()
+
+            async def deliver_if_still_current():
+                try:
+                    if self.leg_ownership.snapshot().generation != generation:
+                        logger.debug(
+                            "📡 servo notify dropped: generation %s → %s",
+                            generation,
+                            self.leg_ownership.snapshot().generation,
+                        )
+                        return
+                    # Callback может быть (angles) или (angles, generation).
+                    cb = self.on_servo_frame
+                    try:
+                        await cb(angles, generation)  # type: ignore[call-arg]
+                    except TypeError:
+                        await cb(angles)
+                except asyncio.CancelledError:
+                    return
+
+            self._pending_notify_task = loop.create_task(deliver_if_still_current())
         except RuntimeError:
             pass
 
-    def set_emotion_pose(self, emotion: str):
+    def invalidate_pending_frames(self, reason: str = "") -> int:
+        """Принудительно бампит generation и отменяет pending notify.
+
+        Вызывать при disconnect устройства, emergency_stop, claim PPO —
+        чтобы никакой queued servo_update не ушёл после смены владельца.
+        Возвращает новое generation.
+        """
+        if self._pending_notify_task is not None and not self._pending_notify_task.done():
+            self._pending_notify_task.cancel()
+            self._pending_notify_task = None
+        # claim/release уже бампят generation; здесь делаем явный bump
+        # через SAFETY-hold на 0, если нет активного SAFETY.
+        snap = self.leg_ownership.snapshot()
+        if snap.owner != SAFETY_OWNER:
+            # Принудительный generation++ без смены owner (через expire-трюк
+            # или прямой доступ нежелателен). Используем краткий SAFETY
+            # preempt + немедленный release, если lease не нужен.
+            # Проще: публичный метод bump_generation в ownership.
+            if hasattr(self.leg_ownership, "bump_generation"):
+                self.leg_ownership.bump_generation()
+            else:
+                # Fallback: claim SAFETY на мгновение через authorize
+                self.leg_ownership.authorize_write(SAFETY_OWNER, [7])
+        new_gen = self.leg_ownership.snapshot().generation
+        if reason:
+            logger.info("Pending servo frames invalidated (gen=%s): %s", new_gen, reason)
+        return new_gen
+
+    def set_emotion_pose(self, emotion: str, owner: str = "LEGACY"):
         """Устанавливает позу по эмоции"""
         if emotion in self.emotion_poses:
-            self.set_all_servos(self.emotion_poses[emotion])
+            self.set_all_servos(self.emotion_poses[emotion], owner=owner)
             logger.info(f"Поза эмоции '{emotion}' установлена")
         else:
             logger.warning(f"Поза для эмоции '{emotion}' не найдена")
 
-    def set_servo(self, servo_id: int, angle: int, notify: bool = True):
-        """Устанавливает угол одного сервопривода"""
+    def set_servo(self, servo_id: int, angle: int, notify: bool = True,
+                  owner: str = "LEGACY") -> bool:
+        """Устанавливает один канал только при наличии права владения."""
         if not 0 <= servo_id < 22:
             logger.warning(f"Неверный ID серво: {servo_id}")
-            return
+            return False
 
-        angle = max(self.config["min_angle"], min(self.config["max_angle"], angle))
-        self.target_angles[servo_id] = angle
-        self.current_angles[servo_id] = angle
-
-        if self.hardware_available:
-            self._send_to_hardware(servo_id, angle)
-
-        if notify:
-            self._notify_servo_frame()
+        angle = max(self.config["min_angle"], min(self.config["max_angle"], int(angle)))
+        try:
+            with self.leg_ownership.write_guard(owner, [servo_id]):
+                self.target_angles[servo_id] = angle
+                self.current_angles[servo_id] = angle
+                if self.hardware_available:
+                    self._send_to_hardware(servo_id, angle)
+                if notify:
+                    self._notify_servo_frame()
+        except OwnershipError as exc:
+            logger.warning("Запись серво отклонена ownership gate: %s", exc)
+            return False
 
         logger.info(f"Серво {servo_id} → {angle}°")
+        return True
 
-    def set_all_servos(self, angles: List[int], notify: bool = True, quiet: bool = False):
-        """Устанавливает углы всех сервоприводов.
+    def set_all_servos(self, angles: List[int], notify: bool = True,
+                       quiet: bool = False, owner: str = "LEGACY") -> bool:
+        """Записывает полный кадр атомарно относительно ownership gate.
 
-        quiet=True — не писать INFO-строку в лог (для потоковых циклов вроде
-        взмаха крыльев, которые шлют кадры десятки раз в секунду)."""
+        Полный кадр пересекает защищённые каналы ног, поэтому при активном
+        чужом lease отклоняется целиком, а не частично.
+        """
         if len(angles) != 22:
             logger.warning(f"Неверное количество углов: {len(angles)} != 22")
-            return
+            return False
 
-        for i, angle in enumerate(angles):
-            angle = max(self.config["min_angle"], min(self.config["max_angle"], angle))
-            self.target_angles[i] = angle
-            self.current_angles[i] = angle
-            if self.hardware_available:
-                self._send_to_hardware(i, angle)
-
-        if notify:
-            self._notify_servo_frame()
+        try:
+            with self.leg_ownership.write_guard(owner, range(22)):
+                clamped = [
+                    max(self.config["min_angle"], min(self.config["max_angle"], int(a)))
+                    for a in angles
+                ]
+                self.target_angles = clamped.copy()
+                self.current_angles = clamped.copy()
+                if self.hardware_available:
+                    for i, angle in enumerate(clamped):
+                        self._send_to_hardware(i, angle)
+                if notify:
+                    self._notify_servo_frame()
+        except OwnershipError as exc:
+            logger.warning("Полный кадр отклонён ownership gate: %s", exc)
+            return False
 
         if not quiet:
-            logger.info(f"Все сервы установлены: {angles}")
+            logger.info(f"Все сервы установлены: {clamped}")
+        return True
 
     def get_current_angles(self) -> List[int]:
         """Возвращает текущие углы"""
         return self.current_angles.copy()
 
     def apply_device_state(self, angles: List[int]):
-        """Принимает РЕАЛЬНЫЕ углы серв, присланные платой (сообщение
-        {"type":"device_state", ...} от ESP32 — см. websocket_server.py).
-        Обновляет current/target_angles БЕЗ повторной отправки на железо и
-        БЕЗ notify — эти данные и так пришли от платы, эхом слать их обратно
-        не нужно (получится бесконечная петля туда-обратно).
+        """Принимает отчёт ESP32 о последних командных/интерполированных
+        значениях сервоприводов (`device_state`).
 
-        Это единственный источник, которому сервер доверяет как "истине" о
-        физическом положении серв: сам сервер их не двигает (hardware_available
-        тут всегда False), реальное движение — на ESP32."""
+        Это НЕ независимое измерение угла вала: в текущей прошивке нет
+        подтверждённых joint encoders. Обновляется только current_angles как
+        оценка последней командной позиции для плавных переходов; target_angles
+        остаётся серверной целью. Пакет не отправляется обратно на устройство.
+        """
         if len(angles) != 22:
             logger.warning(f"device_state: неверное количество углов: {len(angles)} != 22, игнорирую")
             return
 
         clamped = [max(self.config["min_angle"], min(self.config["max_angle"], int(a))) for a in angles]
         self.current_angles = clamped
-        self.target_angles = clamped.copy()
-        logger.info(f"📥 Состояние серв синхронизировано с платой: {clamped}")
+        logger.info(
+            "📥 Получены командные/интерполированные углы ESP32 (не encoder feedback): %s",
+            clamped,
+        )
 
     async def smooth_return_to_default(
         self,
         on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None,
         duration_ms: int = 1500,
         fps: int = 30,
+        owner: str = SAFETY_OWNER,
     ):
         """Плавно возвращает ВСЕ сервы из текущего состояния (self.current_angles —
         в идеале только что синхронизированного с платой через apply_device_state)
@@ -165,14 +252,39 @@ class ServoController:
                 int(start_angles[i] + (default_angles[i] - start_angles[i]) * t)
                 for i in range(22)
             ]
-            self.set_all_servos(frame, notify=False)
+            if not self.set_all_servos(frame, notify=False, owner=owner):
+                logger.warning("Плавный возврат остановлен: ownership gate отклонил кадр")
+                return False
             if on_frame:
                 await on_frame(frame)
             await asyncio.sleep(step_delay)
 
         logger.info("Сервы плавно возвращены в позу по умолчанию (90°)")
 
-    async def _smooth_lead_in(self, target: List[int], on_frame: Optional[Callable], steps: int = 6, step_delay_s: float = 0.03):
+    def _refresh_owner_lease(self, owner: str):
+        """Renew a lease held by this writer; reject a lost or replaced lease."""
+        snapshot = self.leg_ownership.snapshot()
+        if snapshot.owner == owner:
+            self.leg_ownership.heartbeat(owner)
+        elif snapshot.owner is None and owner == "LEGACY":
+            # Compatibility for synchronous legacy frames when no lease exists.
+            return
+        else:
+            raise OwnershipError(
+                f"writer {owner} lost ownership; current owner={snapshot.owner}"
+            )
+
+    async def _sleep_with_heartbeat(self, duration_s: float, owner: str):
+        """Keep motion ownership alive during long keyframe gaps."""
+        remaining = max(0.0, float(duration_s))
+        heartbeat_interval = min(0.1, self.leg_ownership.lease_seconds / 3.0)
+        while remaining > 0:
+            interval = min(heartbeat_interval, remaining)
+            await asyncio.sleep(interval)
+            remaining -= interval
+            self._refresh_owner_lease(owner)
+
+    async def _smooth_lead_in(self, target: List[int], on_frame: Optional[Callable], steps: int = 6, step_delay_s: float = 0.03, owner: str = "LEGACY"):
         """Пункт 2: короткая интерполяция (~180мс) от текущей позы к первому
         кадру нового движения — сглаживает стык при смене владельца арбитра
         (например idle -> environment), чтобы не было рывка "телепортом"
@@ -183,12 +295,14 @@ class ServoController:
         for step in range(1, steps + 1):
             t = step / steps
             angles = [int(round(start[i] + (target[i] - start[i]) * t)) for i in range(len(target))]
-            self.set_all_servos(angles, notify=False)
+            self._refresh_owner_lease(owner)
+            if not self.set_all_servos(angles, notify=False, owner=owner):
+                raise OwnershipError(f"lead-in frame denied for {owner}")
             if on_frame:
                 await on_frame(angles)
             await asyncio.sleep(step_delay_s)
 
-    async def play_frames(self, frames: List[Dict], on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None):
+    async def play_frames(self, frames: List[Dict], on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None, owner: str = "LEGACY"):
         """Единый низкоуровневый стример кадров — сердце и play_animation(),
         и motion_primitives.py (пункт 10 архитектуры: анимация и локомоция
         не два разных пути, а один формат [{"time": ms, "servos": [22]}].
@@ -198,18 +312,22 @@ class ServoController:
         не пускать одновременно две анимации; motion_primitives использует
         тот же флаг через тот же сеттер, см. play_motion())."""
         if frames:
-            await self._smooth_lead_in(frames[0]["servos"], on_frame)
+            await self._smooth_lead_in(frames[0]["servos"], on_frame, owner=owner)
 
         self._active_task = asyncio.current_task()
         try:
             for i, keyframe in enumerate(frames):
-                self.set_all_servos(keyframe["servos"], notify=False)
+                self._refresh_owner_lease(owner)
+                if not self.set_all_servos(keyframe["servos"], notify=False, owner=owner):
+                    raise OwnershipError(f"animation frame denied for {owner}")
                 if on_frame:
                     await on_frame(keyframe["servos"])
                 if i < len(frames) - 1:
                     next_time = frames[i + 1]["time"]
                     current_time = keyframe["time"]
-                    await asyncio.sleep((next_time - current_time) / 1000)
+                    await self._sleep_with_heartbeat(
+                        (next_time - current_time) / 1000, owner
+                    )
         finally:
             if self._active_task is asyncio.current_task():
                 self._active_task = None
@@ -244,13 +362,13 @@ class ServoController:
                 pass
 
         neutral = [90] * 22
-        self.set_all_servos(neutral, notify=False)
+        self.set_all_servos(neutral, notify=False, owner=SAFETY_OWNER)
         if on_frame:
             await on_frame(neutral)
         self.is_animating = False
         logger.warning("🛑 emergency_stop: текущее движение отменено, сервы в нейтральной позе")
 
-    async def play_animation(self, animation_name: str, on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None):
+    async def play_animation(self, animation_name: str, on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None, owner: str = "ANIMATION"):
         """Воспроизводит анимацию.
 
         on_frame — опциональный async-коллбэк, вызывается после каждого кадра
@@ -270,17 +388,27 @@ class ServoController:
 
         if self.is_animating:
             logger.warning("Анимация уже воспроизводится")
-            return
+            return False
+
+        try:
+            self.leg_ownership.claim(owner)
+        except OwnershipError as exc:
+            logger.warning("Анимация отклонена ownership gate: %s", exc)
+            return False
 
         self.is_animating = True
         effective_on_frame = on_frame or self.on_servo_frame
 
         try:
-            await self.play_frames(animation, on_frame=effective_on_frame)
+            await self.play_frames(animation, on_frame=effective_on_frame, owner=owner)
+        except OwnershipError as exc:
+            logger.warning("Анимация остановлена ownership gate: %s", exc)
+            return False
         finally:
+            self.leg_ownership.release(owner)
             self.is_animating = False
 
-    async def play_motion(self, frames: List[Dict], on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None) -> bool:
+    async def play_motion(self, frames: List[Dict], on_frame: Optional[Callable[[List[int]], Awaitable[None]]] = None, owner: str = "BEHAVIOR") -> bool:
         """То же самое, что play_animation(), но кадры приходят уже готовым
         списком (из modules.motion_primitives), а не по имени из animation_book.
         Использует тот же флаг is_animating — локомоция и анимация физически
@@ -290,16 +418,26 @@ class ServoController:
             logger.warning("Сервы заняты (анимация/другой примитив) — локомоция отклонена")
             return False
 
+        try:
+            self.leg_ownership.claim(owner)
+        except OwnershipError as exc:
+            logger.warning("Движение отклонено ownership gate: %s", exc)
+            return False
+
         self.is_animating = True
         effective_on_frame = on_frame or self.on_servo_frame
         try:
-            await self.play_frames(frames, on_frame=effective_on_frame)
+            await self.play_frames(frames, on_frame=effective_on_frame, owner=owner)
+        except OwnershipError as exc:
+            logger.warning("Движение отклонено ownership gate: %s", exc)
+            return False
         finally:
+            self.leg_ownership.release(owner)
             self.is_animating = False
         return True
 
 
-    def interpolate_to_target(self, target: List[int], steps: int = 10, step_delay_ms: int = 50):
+    def interpolate_to_target(self, target: List[int], steps: int = 10, step_delay_ms: int = 50, owner: str = "LEGACY"):
         """Плавно интерполирует текущие углы к целевым"""
         if len(target) != 22:
             return
@@ -310,7 +448,8 @@ class ServoController:
                 int(self.current_angles[i] + (target[i] - self.current_angles[i]) * t)
                 for i in range(22)
             ]
-            self.set_all_servos(new_angles, notify=False)
+            if not self.set_all_servos(new_angles, notify=False, owner=owner):
+                return False
 
         self._notify_servo_frame()
 

@@ -1,0 +1,3 @@
+timestamp_ms,mag_x_raw,mag_y_raw,mag_z_raw,mag_valid,mag_overflow,mag_chip_id,mag_ts_ms,mag_age_ms
+123456,-123,456,-789,1,0,128,123450,6
+123457,1,2,3,1,0,128,,

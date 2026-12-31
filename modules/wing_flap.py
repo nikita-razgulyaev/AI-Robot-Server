@@ -23,7 +23,7 @@ import asyncio
 import logging
 import math
 import time
-from typing import Awaitable, Callable, List, Optional
+from typing import Awaitable, Callable, Dict, Optional
 
 from modules import motion_primitives
 from modules.arbiter import Priority, arbiter
@@ -41,7 +41,7 @@ THROTTLE_EPS = 0.01        # throttle ниже — «стик отпущен»
 
 TWO_PI = 2 * math.pi
 
-FrameCallback = Callable[[List[int]], Awaitable[None]]
+FrameCallback = Callable[[Dict[int, int]], Awaitable[None]]
 
 
 class WingFlapController:
@@ -93,15 +93,17 @@ class WingFlapController:
         return MIN_FLAP_HZ + (MAX_FLAP_HZ - MIN_FLAP_HZ) * throttle
 
     async def _emit(self, wing_deg: int):
-        angles = self._servos.get_current_angles()
-        if all(angles[ch] == wing_deg for ch in motion_primitives.WING_FLAP_CHANNELS):
-            return
+        changed: Dict[int, int] = {}
         for ch in motion_primitives.WING_FLAP_CHANNELS:
-            angles[ch] = wing_deg
-        self._servos.set_all_servos(angles, notify=False, quiet=True)
+            if self._servos.get_current_angles()[ch] == wing_deg:
+                continue
+            if self._servos.set_servo(ch, wing_deg, notify=False, owner="WING_FLAP"):
+                changed[ch] = wing_deg
+        if not changed:
+            return
         on_frame = self._get_on_frame()
         if on_frame:
-            await on_frame(angles)
+            await on_frame(changed)
 
     async def _run(self):
         self._servos._active_task = asyncio.current_task()

@@ -21,6 +21,7 @@ from modules.animation_loader import animation_book
 from modules.behavior import behavior_engine
 from modules.quick_answers import quick_answers
 from modules.chat_log import chat_log
+from modules.imu_contacts_log import imu_contacts_state
 from modules.auth import create_session_token, verify_session_token, is_valid_device_ping
 from modules import backlight_state
 from modules.backlight import is_night
@@ -89,6 +90,7 @@ async def startup():
     logger.info("🦉 Запуск сервера Сорена...")
     robot_brain = RobotBrain()
     robot_brain.on_servo_frame = broadcast_servo_state
+    robot_brain.on_partial_servo_frame = broadcast_servo_partial
     robot_brain.servos.on_servo_frame = broadcast_servo_state
     robot_brain.start_background_tasks()
     asyncio.create_task(_backlight_loop())
@@ -699,6 +701,47 @@ async def send_audio_to_device(websocket: WebSocket, audio_bytes: bytes, chunk_s
         active_connections.discard(target)
 
 
+async def broadcast_servo_state_if_generation(angles: List[int], expected_generation: Optional[int]):
+    """Drop a queued full frame if ownership changed after command dispatch."""
+    if expected_generation is None:
+        return
+    if robot_brain.servos.leg_ownership.snapshot().generation != expected_generation:
+        return
+    await broadcast_servo_state(angles)
+
+
+async def broadcast_servo_partial_if_generation(
+    angles_by_id: Dict[int, int], expected_generation: Optional[int]
+):
+    """Drop a queued partial frame if ownership changed after command dispatch."""
+    if expected_generation is None:
+        return
+    if robot_brain.servos.leg_ownership.snapshot().generation != expected_generation:
+        return
+    await broadcast_servo_partial(angles_by_id)
+
+
+async def broadcast_servo_partial(angles_by_id: Dict[int, int]):
+    """Отправляет только явно изменённые каналы, не затрагивая чужие суставы."""
+    if not device_connections or not angles_by_id:
+        return
+    servo_cmd = {
+        "type": "servo_update",
+        "angles": {str(int(i)): int(a) for i, a in angles_by_id.items() if 0 <= int(i) < 22},
+    }
+    if not servo_cmd["angles"]:
+        return
+    dead = []
+    for conn in list(device_connections):
+        try:
+            await conn.send_json(servo_cmd)
+        except Exception:
+            dead.append(conn)
+    for conn in dead:
+        device_connections.discard(conn)
+        active_connections.discard(conn)
+
+
 async def broadcast_servo_angles_to_devices(angles: List[int]):
     """Шлёт полный кадр углов (22 int) всем подключённым устройствам как
     servo_update — используется как on_frame-коллбэк для
@@ -974,6 +1017,9 @@ async def handle_text_message(websocket: WebSocket, text: str):
                         "set_control_mode", "get_control_mode",
                         "set_locomotion_mode", "get_locomotion_mode", "flap"]:
             result = await dispatch_command_with_sfx(data)
+            servo_write_generation = None
+            if msg_type in ("servo", "servo_multi") and result.get("status") == "ok":
+                servo_write_generation = robot_brain.servos.leg_ownership.snapshot().generation
 
             if msg_type == "text":
                 audio_hex = result.pop("audio", "") if isinstance(result, dict) else ""
@@ -988,10 +1034,19 @@ async def handle_text_message(websocket: WebSocket, text: str):
                             logger.warning("📡 [TX audio] плата не подключена — озвучка текстовой команды некому доставить")
 
             await websocket.send_json(result)
-            if msg_type in ("servo", "servo_multi"):
+            if msg_type == "servo" and result.get("status") == "ok":
+                # Single-channel command must stay partial; never echo a full
+                # stale 22-channel frame while PPO owns the legs.
+                await broadcast_servo_partial_if_generation(
+                    {int(data["id"]): int(data["angle"])},
+                    servo_write_generation,
+                )
+            elif msg_type == "servo_multi" and result.get("status") == "ok":
                 angles = robot_brain.servos.get_current_angles()
-                logger.info(f"📡 [TX servo] manual {msg_type} trigger → broadcasting angles: {angles}")
-                await broadcast_servo_state(angles)
+                logger.info(f"📡 [TX servo] manual servo_multi trigger → broadcasting accepted frame")
+                await broadcast_servo_state_if_generation(
+                    angles, servo_write_generation
+                )
         elif msg_type == "ping":
             is_new_device = websocket not in device_connections
             device_connections.add(websocket)
@@ -1015,7 +1070,31 @@ async def handle_text_message(websocket: WebSocket, text: str):
                     asyncio.create_task(_handle_new_device_connection(websocket))
             await websocket.send_json({"type": "hello_ack", "client": client})
         elif msg_type == "sensor":
-            behavior_engine.on_sensor(bool(data.get("paw")), bool(data.get("wing")))
+            # Stage 14 merge: left_foot / right_foot (legacy paw/wing as fallback)
+            left = data.get("left_foot", data.get("paw"))
+            right = data.get("right_foot", data.get("wing"))
+            if left is not None and right is not None:
+                lf, rf = bool(left), bool(right)
+                behavior_engine.on_sensor(lf, rf)
+                imu_contacts_state.update_feet_only(lf, rf)
+            else:
+                behavior_engine.on_sensor(bool(data.get("paw")), bool(data.get("wing")))
+        elif msg_type == "imu_contacts":
+            imu_contacts_state.update_from_message(data)
+            left = data.get("left_foot")
+            right = data.get("right_foot")
+            feet = data.get("foot_contacts")
+            if left is None and isinstance(feet, (list, tuple)) and len(feet) >= 2:
+                left, right = feet[0], feet[1]
+            if left is not None and right is not None:
+                behavior_engine.on_sensor(bool(left), bool(right))
+            logger.debug(
+                "📥 imu_contacts valid=%s feet=%s/%s gyro=%s",
+                imu_contacts_state.valid,
+                imu_contacts_state.left_foot,
+                imu_contacts_state.right_foot,
+                imu_contacts_state.gyro_rad_s,
+            )
         elif msg_type == "device_state":
             raw_angles = data.get("angles")
             if raw_angles:
@@ -1032,7 +1111,13 @@ async def handle_text_message(websocket: WebSocket, text: str):
                     angles_list = [int(a) for a in raw_angles]
                 robot_brain.servos.apply_device_state(angles_list)
 
-            if "paw" in data and "wing" in data:
+            left = data.get("left_foot", data.get("paw"))
+            right = data.get("right_foot", data.get("wing"))
+            if left is not None and right is not None:
+                lf, rf = bool(left), bool(right)
+                behavior_engine.on_sensor(lf, rf, initial=True)
+                imu_contacts_state.update_feet_only(lf, rf)
+            elif "paw" in data and "wing" in data:
                 behavior_engine.on_sensor(bool(data.get("paw")), bool(data.get("wing")), initial=True)
 
             raw_backlight = data.get("backlight")
@@ -1160,9 +1245,29 @@ async def _send_servo_update(websocket: WebSocket, vision_result: dict):
     else:
         delta = {str(i): a for i, a in enumerate(servo_angles) if a != last_sent_angles[i]}
 
+    ownership = robot_brain.servos.leg_ownership.snapshot()
+    from modules.leg_servo_ownership import LEG_SERVO_IDS
+    protected = set(LEG_SERVO_IDS) if ownership.owner is not None else set()
+
+    if protected:
+        delta = {key: value for key, value in delta.items() if int(key) not in protected}
+        # Retain the last device-sent values for protected channels. This makes
+        # their accumulated delta visible again after the PPO lease is released.
+        if last_sent_angles is None:
+            next_last_sent = list(servo_angles)
+            for channel in protected:
+                next_last_sent[channel] = robot_brain.servos.get_current_angles()[channel]
+        else:
+            next_last_sent = list(last_sent_angles)
+        for channel in range(22):
+            if channel not in protected:
+                next_last_sent[channel] = servo_angles[channel]
+    else:
+        next_last_sent = list(servo_angles)
+
     if not delta:
-        _last_servo_send[websocket] = (now, last_sent_angles)
-        logger.debug(f"📡 [TX servo] no delta to {websocket.client.host}:{websocket.client.port}")
+        _last_servo_send[websocket] = (now, next_last_sent)
+        logger.debug(f"📡 [TX servo] no allowed delta to {websocket.client.host}:{websocket.client.port}")
         return
 
     servo_cmd = {
@@ -1178,7 +1283,7 @@ async def _send_servo_update(websocket: WebSocket, vision_result: dict):
         f"offset_y={vision_result['face_offset'][1]:.2f}"
     )
     await websocket.send_json(servo_cmd)
-    _last_servo_send[websocket] = (now, list(servo_angles))
+    _last_servo_send[websocket] = (now, next_last_sent)
 
 
 # ===== ПАНЕЛЬ УПРАВЛЕНИЯ =====
